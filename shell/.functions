@@ -13,3 +13,8 @@ archive () {
 function release(){
     "$HOME/.dotfiles/tools/bin/release" "$@";
 }
+
+# update Composer dependencies and issue a patch release
+function bump(){
+    "$HOME/.dotfiles/tools/bin/bump" "$@";
+}

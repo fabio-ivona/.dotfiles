@@ -118,6 +118,7 @@ bash bootstrap
    - `localip` shows current local IPs
    - `mkd` creates a folder and move into it
    - `archive` create a zip archive of a folder
+   - `bump` updates Composer dependencies from the project root, commits any changes as `bump`, pushes, and publishes a patch with `release`. Start with a clean Git working tree. Rebuild the executable in `tools/bin` with `make -C tools/bumper` from the dotfiles root, as with `tools/releaser`.
    
 
 </details>
