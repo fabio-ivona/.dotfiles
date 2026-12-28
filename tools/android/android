@@ -1,0 +1,254 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() {
+    local code=$1
+    shift
+    printf 'android-%s: %s\n' "$action" "$*" >&2
+    exit "$code"
+}
+
+action=${0##*/}
+action=${action#android-}
+export PATH=/usr/bin:/bin
+source "$HOME/.config/codex-android/config.env"
+export ANDROID_HOME ANDROID_AVD_HOME FLUTTER_ROOT JAVA_HOME
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export PATH="$FLUTTER_ROOT/bin:$ANDROID_HOME/platform-tools:$JAVA_HOME/bin:$PATH"
+unset ANDROID_SERIAL ADB_SERVER_SOCKET ANDROID_ADB_SERVER_PORT ANDROID_ADB_SERVER_ADDRESS
+adb="$ANDROID_HOME/platform-tools/adb"
+emulator="$ANDROID_HOME/emulator/emulator"
+flutter="$FLUTTER_ROOT/bin/flutter"
+serial="emulator-$PORT"
+[[ $AVD =~ ^[[:alnum:]_.-]+$ && $PORT =~ ^[0-9]+$ ]] &&
+    (( PORT >= 5554 && PORT <= 5682 && PORT % 2 == 0 )) || fail 2 'Invalid AVD or console port'
+for seconds in "$BOOT_TIMEOUT" "$STOP_TIMEOUT" "$TEST_TIMEOUT"; do
+    [[ $seconds =~ ^[1-9][0-9]*$ ]] || fail 2 'Timeouts must be positive integers'
+done
+[[ -x $adb && -x $emulator && -f $ANDROID_AVD_HOME/$AVD.ini ]] || fail 2 'Check Android SDK and AVD configuration'
+
+mkdir -p -m 700 "$LOG_DIR"
+exec 9>"$LOG_DIR/session.lock"
+case "$action" in
+    status|logs|screenshot) flock -sn 9 || fail 75 'Emulator lifecycle operation in progress' ;;
+    start|stop|reset|test) flock -n 9 || fail 75 'Emulator busy, including possible active test session' ;;
+    *) fail 2 'Unknown Android command' ;;
+esac
+
+serial_entry() {
+    local devices
+    devices=$(timeout -k 2 6 "$adb" devices -l) || fail 1 'ADB discovery failed'
+    entry=$(awk -v target="$serial" '$1 == target {print}' <<<"$devices")
+}
+
+# Pin ADB commands to a single transport, including the identity check.
+probe() {
+    local entry name
+    transport=
+    serial_entry
+    [[ -n $entry ]] || return 1
+    [[ $entry =~ ^$serial[[:space:]]+device[[:space:]] && $entry =~ transport_id:([0-9]+)$ ]] || return 2
+    transport=${BASH_REMATCH[1]}
+    name=$(device emu avd name) || return 2
+    name=${name//$'\r'/}
+    [[ -n $name ]] || return 2
+    [[ $name == "$AVD"$'\n'OK ]] || fail 3 "Unexpected AVD on $serial: $name"
+}
+
+device() {
+    timeout -k 2 8 "$adb" -t "$transport" "$@"
+}
+
+require_device() {
+    probe || fail 3 "$serial is absent, offline or unverified"
+}
+
+ports_free() {
+    python3 - "$PORT" <<'PY'
+import socket, sys
+for port in (int(sys.argv[1]), int(sys.argv[1]) + 1):
+    for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            with socket.socket(family) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind((host, port))
+        except OSError as error:
+            if family == socket.AF_INET6 and error.errno in (97, 99):
+                continue
+            print(f"Port {port}: {error}", file=sys.stderr)
+            sys.exit(1)
+PY
+}
+
+ready() {
+    local boot packages
+    boot=$(device shell getprop sys.boot_completed) || return 1
+    [[ ${boot%$'\r'} == 1 ]] || return 1
+    packages=$(device shell pm path android) || return 1
+    [[ $packages == package:/* ]]
+}
+
+start() {
+    local deadline=$((SECONDS + BOOT_TIMEOUT)) pid= log= state
+    local -a options=(-no-window)
+    case "${1-}" in
+        --gui) options=() ;;
+        --wipe-data) options+=(-wipe-data) ;;
+        '') ;;
+        *) fail 2 'Usage: android-start [--gui]' ;;
+    esac
+    if probe; then
+        [[ ${1-} != --wipe-data ]] || fail 3 'Emulator still running'
+    else
+        state=$?
+        (( state == 1 )) || fail 3 "$serial is offline or unverified"
+        ports_free || fail 3 'Emulator ports in use'
+        log=$(mktemp "$LOG_DIR/emulator-XXXXXXXX.log")
+        printf 'Starting %s on %s. Log: %s
+' "$AVD" "$serial" "$log" >&2
+        nohup setsid "$emulator" -avd "$AVD" -port "$PORT" -accel on             -cores 4 -memory 4096 -gpu swiftshader_indirect -no-audio             -no-boot-anim -no-snapshot "${options[@]}" </dev/null >"$log" 2>&1 9>&- &
+        pid=$!
+    fi
+    while (( SECONDS < deadline )); do
+        if probe && ready; then
+            printf '%s (%s) ready
+' "$AVD" "$serial"
+            return
+        fi
+        if [[ -n $pid ]] && ! kill -0 "$pid" 2>/dev/null; then
+            fail 1 "Emulator exited. See $log"
+        fi
+        sleep 1
+    done
+    fail 124 "Android or package manager timed out. Logs: $LOG_DIR"
+}
+
+stop() {
+    local deadline=$((SECONDS + STOP_TIMEOUT)) state entry
+    if probe; then
+        device emu kill >/dev/null || fail 1 'Emulator shutdown command failed'
+    else
+        state=$?
+        (( state == 1 )) && ports_free || fail 3 'Cannot verify emulator or ports in use'
+    fi
+    while (( SECONDS < deadline )); do
+        # ADB can retain the transport after the console has closed.
+        serial_entry
+        if [[ -z $entry ]] && ports_free 2>/dev/null; then
+            printf '%s stopped
+' "$AVD"
+            return
+        fi
+        sleep 1
+    done
+    fail 124 'Emulator shutdown timed out'
+}
+
+status() {
+    local acceleration api boot state
+    printf 'AVD: %s
+Serial: %s
+' "$AVD" "$serial"
+    if acceleration=$(timeout -k 2 10 "$emulator" -accel-check 2>&1); then
+        printf 'Acceleration: %s
+' "$(sed -n '3p' <<<"$acceleration")"
+    else
+        printf 'Acceleration unavailable: %s
+' "$acceleration"
+    fi
+    if probe; then
+        api=$(device shell getprop ro.build.version.sdk)
+        boot=$(device shell getprop sys.boot_completed)
+        printf 'ADB: connected, identity verified
+API: %s
+Boot completed: %s
+' "${api%$'\r'}" "${boot:-0}"
+        ready || fail 1 'Android or package manager not ready'
+        echo 'Package manager: ready'
+    else
+        state=$?
+        if (( state == 1 )) && ports_free; then
+            echo 'ADB: disconnected (stopped)'
+            exit 1
+        fi
+        fail 3 'ADB offline, identity unverified or ports occupied'
+    fi
+}
+
+screenshot() {
+    local output=$1 temp
+    require_device
+    [[ ! -d $output ]] || fail 2 'Expected a file path'
+    temp=$(mktemp -- "$(dirname -- "$output")/.android-shot-XXXXXXXX")
+    trap 'rm -f -- "$temp"' EXIT
+    timeout -k 2 30 "$adb" -t "$transport" exec-out screencap -p >"$temp"
+    /usr/bin/python3 - "$temp" <<'PY' || fail 1 'Invalid PNG'
+import sys
+from PIL import Image
+
+with Image.open(sys.argv[1], formats=["PNG"]) as image:
+    image.verify()
+with Image.open(sys.argv[1], formats=["PNG"]) as image:
+    image.load()
+PY
+    mv -T -- "$temp" "$output"
+    trap - EXIT
+    printf 'Screenshot: %s
+' "$output"
+}
+
+case "$action" in
+    start)
+        (( $# <= 1 )) && [[ -z ${1-} || $1 == --gui ]] || fail 2 'Usage: android-start [--gui]'
+        start "$@"
+        ;;
+    stop|status)
+        (( $# == 0 )) || fail 2 "Usage: android-$action"
+        "$action"
+        ;;
+    reset)
+        if (( $# == 0 )); then
+            [[ -t 0 ]] || fail 2 'Use android-reset --yes to erase all AVD data'
+            read -r -t 60 -p "Erase all data on $AVD? Type its name to confirm: " answer || fail 2 'Cancelled'
+            [[ $answer == "$AVD" ]] || fail 2 'Cancelled'
+        else
+            [[ $# == 1 && $1 == --yes ]] || fail 2 'Usage: android-reset [--yes]'
+        fi
+        stop
+        start --wipe-data
+        ;;
+    screenshot)
+        [[ $# == 1 && -n $1 ]] || fail 2 'Usage: android-screenshot PATH'
+        screenshot "$1"
+        ;;
+    logs)
+        require_device
+        buffers=()
+        if [[ ${1-} == --crash ]]; then
+            buffers=(-b crash)
+            shift
+        fi
+        timeout -k 2 30 "$adb" -t "$transport" logcat -d "${buffers[@]}" "$@"
+        ;;
+    test)
+        [[ -x $flutter && -f pubspec.yaml && -d integration_test ]] || fail 2 'Run from a Flutter project with integration_test/'
+        has_target=false
+        for arg in "$@"; do
+            case "$arg" in
+                -d*|--device-id*|--dev|--devi|--devic|--device|--) fail 2 'Device selection is managed by android-test' ;;
+                integration_test|integration_test/*|./integration_test/*|"$PWD"/integration_test/*) has_target=true ;;
+            esac
+        done
+        if ! "$has_target"; then
+            set -- integration_test "$@"
+        fi
+        start
+        require_device
+        # Allow read-only diagnostics while the test owns the emulator.
+        exec 8>"$LOG_DIR/test.lock"
+        flock -n 8 || fail 75 'An Android test is already running'
+        flock -s 9
+        export ANDROID_SERIAL="$serial"
+        exec timeout -k 10 "$TEST_TIMEOUT" "$flutter" test -d "$serial" "$@"
+        ;;
+esac
