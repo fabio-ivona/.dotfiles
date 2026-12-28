@@ -18,7 +18,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Println("Run bump from the project root to update Composer dependencies, commit, push, and release a patch.")
+		fmt.Println("Run bump from the project root to pull with rebase, update Composer dependencies, commit, push, and release a patch.")
 		return nil
 	}
 	if len(args) != 0 {
@@ -47,6 +47,9 @@ func run(args []string) error {
 	}
 	if status != "" {
 		return fmt.Errorf("working tree %q has uncommitted changes:\n%s", repoDir, status)
+	}
+	if err := runCommand(repoDir, nil, "git", "pull", "--rebase"); err != nil {
+		return err
 	}
 	if err := runCommand(projectDir, nil, composer...); err != nil {
 		return err
